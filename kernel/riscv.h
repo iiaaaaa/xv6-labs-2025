@@ -359,11 +359,18 @@ typedef uint64 *pagetable_t; // 512 PTEs
 
 #define PGSIZE 4096 // bytes per page
 #define PGSHIFT 12  // bits of offset within a page
+// Size of a RISC-V level-1 megapage: 2 MiB.
+#define SUPERPGSHIFT 21
+#define SUPERPGSIZE  (1L << SUPERPGSHIFT)
+
+#define SUPERPGROUNDUP(sz) \
+  (((sz) + SUPERPGSIZE - 1) & ~(SUPERPGSIZE - 1))
+
+#define SUPERPGROUNDDOWN(a) \
+  ((a) & ~(SUPERPGSIZE - 1))
 
 #ifdef LAB_PGTBL
-#define SUPERPGSIZE (2 * (1 << 20)) // bytes per page
-#define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
-#define SUPERPGROUNDDOWN(sz) (SUPERPGROUNDUP(sz)-SUPERPGSIZE)
+
 #endif
 
 #define PGROUNDUP(sz)  (((sz)+PGSIZE-1) & ~(PGSIZE-1))

@@ -1,0 +1,2 @@
+This version of the page-table lab has no separate written questions.
+The required pgtbltest cases have been completed and verified.

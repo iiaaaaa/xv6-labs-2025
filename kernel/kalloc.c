@@ -23,11 +23,33 @@ struct {
   struct run *freelist;
 } kmem;
 
+// pgtbltest grows a process by 8 superpages and then forks it.
+// Parent and child therefore need 16 distinct 2-MiB regions.
+#define NSUPER 16
+
+#define SUPERSTART \
+  (PHYSTOP - NSUPER * SUPERPGSIZE)
+
+struct {
+  struct spinlock lock;
+  struct run *freelist;
+} supermem;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+  initlock(&supermem.lock, "supermem");
+
+  // Ordinary 4-KiB pages use memory below SUPERSTART.
+  freerange(end, (void *)SUPERSTART);
+
+  // Reserve the top of physical memory for 2-MiB pages.
+  for(uint64 pa = SUPERSTART;
+      pa < PHYSTOP;
+      pa += SUPERPGSIZE){
+    superfree((void *)pa);
+  }
 }
 
 void
@@ -48,7 +70,7 @@ kfree(void *pa)
 {
   struct run *r;
 
-  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= SUPERSTART)
     panic("kfree");
 
   // Fill with junk to catch dangling refs.
@@ -79,4 +101,44 @@ kalloc(void)
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
+}
+
+void
+superfree(void *pa)
+{
+  struct run *r;
+
+  if(((uint64)pa % SUPERPGSIZE) != 0 ||
+     (uint64)pa < SUPERSTART ||
+     (uint64)pa >= PHYSTOP)
+    panic("superfree");
+
+  // Fill with junk to catch dangling references.
+  memset(pa, 1, SUPERPGSIZE);
+
+  r = (struct run *)pa;
+
+  acquire(&supermem.lock);
+  r->next = supermem.freelist;
+  supermem.freelist = r;
+  release(&supermem.lock);
+}
+
+void *
+superalloc(void)
+{
+  struct run *r;
+
+  acquire(&supermem.lock);
+
+  r = supermem.freelist;
+  if(r)
+    supermem.freelist = r->next;
+
+  release(&supermem.lock);
+
+  if(r)
+    memset((char *)r, 5, SUPERPGSIZE);
+
+  return (void *)r;
 }
