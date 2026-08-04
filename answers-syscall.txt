@@ -1,0 +1,65 @@
+cd ~/xv6-labs-2025
+
+cat > answers-syscall.txt <<'EOF'
+1. Looking at the backtrace output, which function called syscall?
+
+The function usertrap() called syscall().
+
+
+2. What is the value of p->trapframe->a7, and what does that value represent?
+
+The value of p->trapframe->a7 was 0xf, which is decimal 15.
+
+Register a7 stores the system call number supplied by the user process.
+In this execution, system call number 15 corresponds to SYS_open. The
+init process was calling open to open the console device.
+
+
+3. What was the previous mode that the CPU was in?
+
+The previous CPU mode was user mode.
+
+The observed value of sstatus was 0x200000022. The SPP bit, bit 8 of
+sstatus, was zero, which indicates that the processor was previously
+running in user mode before trapping into supervisor mode.
+
+
+4. Write down the assembly instruction at which the kernel panicked.
+Which register corresponds to the variable num?
+
+The faulting assembly instruction was:
+
+    lw a3,0(zero)
+
+The register corresponding to the C variable num was a3.
+
+The faulting instruction was located at address 0x80002c08, corresponding
+to syscall() in kernel/syscall.c at line 137.
+
+
+5. Why did the kernel crash?
+
+The statement:
+
+    num = *(int *)0;
+
+made the kernel attempt to load a 32-bit integer from virtual address
+zero. Address zero is not mapped in the kernel address space, so the load
+instruction caused a load page fault.
+
+The observed exception values were:
+
+    scause = 0xd
+    sepc   = 0x80002c08
+    stval  = 0x0
+
+The scause value 0xd represents a load page fault. The sepc value is the
+address of the faulting instruction, and stval contains the invalid
+virtual address that the instruction attempted to access.
+
+
+6. What is the name of the process that was running when the kernel
+panicked? What is its process ID?
+
+The process name was init, and its process ID was 1.
+EOF

@@ -167,6 +167,8 @@ freeproc(struct proc *p)
   p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
+  p->syscall_mask = 0;
+  p->allowed_path[0] = 0;
   p->xstate = 0;
   p->state = UNUSED;
 }
@@ -275,6 +277,8 @@ kfork(void)
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+  np->syscall_mask = p->syscall_mask;
+  safestrcpy(np->allowed_path, p->allowed_path, sizeof(np->allowed_path));
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
