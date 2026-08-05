@@ -1,6 +1,3 @@
-cd ~/xv6-labs-2025
-
-cat > answers-syscall.txt <<'EOF'
 1. Looking at the backtrace output, which function called syscall?
 
 The function usertrap() called syscall().
@@ -62,4 +59,3 @@ virtual address that the instruction attempted to access.
 panicked? What is its process ID?
 
 The process name was init, and its process ID was 1.
-EOF
