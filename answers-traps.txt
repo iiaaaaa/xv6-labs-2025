@@ -1,0 +1,13 @@
+1. RISC-V passes function arguments in registers a0 through a7. In main's call to printf, 13 is in a2.
+
+2. There are no calls to f or g in main: the compiler inlined both functions and computed the result directly (the value 12 is loaded for printf).
+
+3. printf is located at address 0x00000000000006f8.
+
+4. The jal instruction that calls printf is at 0x38, so ra contains the address of the following instruction: 0x000000000000003c.
+
+5. The output is He110 World. 57616 is 0xe110, and RISC-V is little-endian, so i is stored as the bytes 0x72, 0x6c, 0x64, 0x00, which form the string "rld".
+
+6. On a big-endian RISC-V machine, i should be 0x726c6400 to produce the same string. 57616 does not need to change.
+
+7. It prints x=3 followed by an unspecified value for y. printf expects a second integer argument in a1, but none was supplied, so it reads whatever value happens to be in that register.
