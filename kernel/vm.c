@@ -299,26 +299,40 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  int changed = 0;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;
+
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    if(flags & PTE_W){
+      flags = (flags & ~PTE_W) | PTE_COW;
+
+      *pte = PA2PTE(pa) | flags;
+      changed = 1;
     }
+
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+
+    krefinc(pa);
   }
+
+  if(changed)
+    sfence_vma();
+
   return 0;
 
- err:
+err:
+  if(changed)
+    sfence_vma();
+
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
@@ -346,31 +360,98 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
   pte_t *pte;
 
   while(len > 0){
+    // 当前要写入的用户虚拟地址所在页的起始地址
     va0 = PGROUNDDOWN(dstva);
+
+    // 非法虚拟地址
     if(va0 >= MAXVA)
       return -1;
-  
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+
+    /*
+     * 先找到当前页的 PTE。
+     *
+     * COW 页本身仍然是有效映射，所以 walkaddr() 能找到它。
+     * 但是它的 PTE_W 已经被清除。
+     *
+     * 因此不能只依赖后面的 walkaddr() / PTE_W 检查，
+     * 必须先主动检查 PTE_COW。
+     */
+    pte = walk(pagetable, va0, 0);
+
+    if(pte != 0 &&
+       (*pte & PTE_V) &&
+       (*pte & PTE_U) &&
+       (*pte & PTE_COW)){
+
+      /*
+       * copyout() 是内核直接向用户页写数据，
+       * 不会像用户态写操作一样自动触发 Store Page Fault。
+       *
+       * 所以这里主动调用 vmfault() 完成 COW。
+       */
+      pa0 = vmfault(pagetable, va0, 0);
+
+      if(pa0 == 0)
         return -1;
+    } else {
+      /*
+       * 普通页面：
+       * 使用原来的逻辑获得物理地址。
+       */
+      pa0 = walkaddr(pagetable, va0);
+
+      /*
+       * 页面尚未映射时，可能是 lazy allocation。
+       * 调用原来的 vmfault() 进行分配。
+       */
+      if(pa0 == 0){
+        pa0 = vmfault(pagetable, va0, 0);
+
+        if(pa0 == 0)
+          return -1;
       }
     }
 
+    /*
+     * vmfault() 可能已经修改了页表，
+     * 因此重新获取 PTE。
+     */
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
+
+    if(pte == 0)
+      return -1;
+
+    /*
+     * 禁止 copyout 写真正的只读页面，
+     * 例如用户程序的 text/code segment。
+     *
+     * 正常的 COW 页经过上面的 vmfault() 后，
+     * 此时已经恢复了 PTE_W。
+     */
     if((*pte & PTE_W) == 0)
       return -1;
-      
+
+    /*
+     * 本轮最多复制到当前页末尾。
+     */
     n = PGSIZE - (dstva - va0);
+
     if(n > len)
       n = len;
+
+    /*
+     * 从内核缓冲区 src，
+     * 复制到用户虚拟地址对应的物理内存。
+     */
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
     len -= n;
     src += n;
+
+    // 下一轮从下一页开始
     dstva = va0 + PGSIZE;
   }
+
   return 0;
 }
 
@@ -455,20 +536,109 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  // 超过进程地址空间，非法访问
+  if(va >= p->sz)
     return 0;
+
+  // 页面对齐
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+
+  /*
+   * COW page fault
+   *
+   * COW 页面已经映射，所以必须在 ismapped() 判断之前处理。
+   * read == 0 表示这是写相关的 fault。
+   */
+  pte_t *pte = walk(pagetable, va, 0);
+
+  if(read == 0 &&
+     pte != 0 &&
+     (*pte & PTE_V) &&
+     (*pte & PTE_U) &&
+     (*pte & PTE_COW) &&
+     !(*pte & PTE_W)){
+
+    uint64 pa = PTE2PA(*pte);
+    uint flags = PTE_FLAGS(*pte);
+
+    /*
+     * 如果这个物理页现在只有当前进程在使用，
+     * 就没必要再复制一份。
+     *
+     * 直接取消 COW，并恢复写权限。
+     */
+    if(krefcnt(pa) == 1){
+      flags = (flags | PTE_W) & ~PTE_COW;
+
+      *pte = PA2PTE(pa) | flags;
+
+      sfence_vma();
+
+      return pa;
+    }
+
+    /*
+     * 还有其他进程共享这个物理页：
+     * 真正执行 Copy-on-Write。
+     */
+    char *newmem = kalloc();
+
+    if(newmem == 0)
+      return 0;
+
+    // 把旧物理页内容复制到新物理页
+    memmove(newmem, (char *)pa, PGSIZE);
+
+    // 新页恢复写权限，并清除 COW 标志
+    flags = (flags | PTE_W) & ~PTE_COW;
+
+    // 当前进程的 PTE 改为指向新的物理页
+    *pte = PA2PTE((uint64)newmem) | flags;
+
+    // 刷新 TLB
+    sfence_vma();
+
+    /*
+     * 当前进程已经不再引用旧物理页。
+     * kfree() 此时不是一定真正释放，
+     * 而是先把引用计数减 1。
+     */
+    kfree((void *)pa);
+
+    return (uint64)newmem;
+  }
+
+  /*
+   * =============================
+   * 原来的 lazy allocation
+   * =============================
+   *
+   * 如果已经映射，而且又不是上面处理的 COW，
+   * 说明这个 fault 不能由 vmfault() 解决。
+   */
+  if(ismapped(pagetable, va)){
     return 0;
   }
-  mem = (uint64) kalloc();
+
+  // 为 lazy allocation 分配新的物理页
+  mem = (uint64)kalloc();
+
   if(mem == 0)
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+
+  // 新页清零
+  memset((void *)mem, 0, PGSIZE);
+
+  // 映射为普通用户可读写页面
+  if(mappages(p->pagetable,
+              va,
+              PGSIZE,
+              mem,
+              PTE_W | PTE_U | PTE_R) != 0){
     kfree((void *)mem);
     return 0;
   }
+
   return mem;
 }
 
