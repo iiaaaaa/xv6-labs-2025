@@ -1,6 +1,6 @@
 from __future__ import print_function
 
-import sys, os, re, time, socket, select, subprocess, errno, shutil, random, string, json
+import sys, os, re, time, socket, select, subprocess, errno, shutil, random, string, json, signal
 from subprocess import check_call, Popen
 from optparse import OptionParser
 
@@ -294,25 +294,27 @@ __all__ += ["QEMU", "GDBClient"]
 class QEMU(object):
     _GDBPORT = None
 
-    def __init__(self, *make_args):
+    def __init__(self, *make_args, use_gdb=True):
         # Check that QEMU is not currently running
-        try:
-            GDBClient(self.get_gdb_port(), timeout=0).close()
-        except socket.error:
-            pass
-        else:
-            print("""\
+        if use_gdb:
+            try:
+                GDBClient(self.get_gdb_port(), timeout=0).close()
+            except socket.error:
+                pass
+            else:
+                print("""\
 GDB stub found on port %d.
 QEMU appears to already be running.  Please exit it if possible or use
 'killall qemu' or 'killall qemu.real'.""" % self.get_gdb_port(), file=sys.stderr)
-            sys.exit(1)
+                sys.exit(1)
 
         if options.verbose:
             show_command(("make",) + make_args)
         cmd = ("make", "-s", "--no-print-directory") + make_args
         self.proc = Popen(cmd, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT,
-                          stdin=subprocess.PIPE)
+                          stdin=subprocess.PIPE,
+                          start_new_session=True)
         # Accumulated output as a string
         self.output = ""
         # Accumulated output as a bytearray
@@ -359,7 +361,15 @@ QEMU appears to already be running.  Please exit it if possible or use
 
     def kill(self):
         if self.proc:
-            self.proc.terminate()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
 
 class GDBClient(object):
     def __init__(self, port, timeout=15):
@@ -442,45 +452,50 @@ class Runner():
         should be a list of additional arguments to pass to make.  The
         timeout argument bounds how long to run before returning."""
 
-        def run_qemu_kw(target_base="qemu", make_args=[], timeout=30):
-            return target_base, make_args, timeout
-        target_base, make_args, timeout = run_qemu_kw(**kw)
+        def run_qemu_kw(target_base="qemu", make_args=[], timeout=30,
+                        use_gdb=False):
+            return target_base, make_args, timeout, use_gdb
+        target_base, make_args, timeout, use_gdb = run_qemu_kw(**kw)
 
         # Start QEMU
         pre_make()
-        self.qemu = QEMU(target_base + "-gdb", *make_args)
+        self.qemu = QEMU(target_base + "-gdb" if use_gdb else target_base,
+                          *make_args, use_gdb=use_gdb)
         self.gdb = None
 
         try:
-            # Wait for QEMU to start or make to fail.  This will set
-            # self.gdb if QEMU starts.
-            self.qemu.on_output = [self.__monitor_start]
-            self.__react([self.qemu], timeout=90)
-            self.qemu.on_output = []
-            if self.gdb is None:
-                print("Failed to connect to QEMU; output:")
-                print(self.qemu.output)
-                sys.exit(1)
+            if use_gdb:
+                # Wait for QEMU to start or make to fail.  This will set
+                # self.gdb if QEMU starts.
+                self.qemu.on_output = [self.__monitor_start]
+                self.__react([self.qemu], timeout=90)
+                self.qemu.on_output = []
+                if self.gdb is None:
+                    print("Failed to connect to QEMU; output:")
+                    print(self.qemu.output)
+                    sys.exit(1)
             post_make()
 
             # QEMU and GDB are up
-            self.reactors = [self.qemu, self.gdb]
+            self.reactors = [self.qemu] + ([self.gdb] if self.gdb else [])
 
             # Start monitoring
             for m in self.__default_monitors + monitors:
                 m(self)
 
             # Run and react
-            self.gdb.cont()
+            if self.gdb:
+                self.gdb.cont()
             self.__react(self.reactors, timeout)
         finally:
             # Shutdown QEMU
             try:
-                if self.gdb is None:
+                if use_gdb and self.gdb is None:
                     sys.exit(1)
                 self.qemu.kill()
                 self.__react(self.reactors, 5)
-                self.gdb.close()
+                if self.gdb:
+                    self.gdb.close()
                 self.qemu.wait()
             except:
                 print("""\
