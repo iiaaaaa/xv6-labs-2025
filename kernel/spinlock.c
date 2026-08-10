@@ -121,32 +121,80 @@ release(struct spinlock *lk)
 }
 
 #ifdef LAB_LOCK
+
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  for(;;){
+    acquire(&rwlk->lock);
+
+    if(rwlk->writer == 0 &&
+       rwlk->waiting_writers == 0){
+
+      rwlk->readers++;
+
+      release(&rwlk->lock);
+      return;
+    }
+
+    release(&rwlk->lock);
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  acquire(&rwlk->lock);
+
+  if(rwlk->readers <= 0)
+    panic("read_release");
+
+  rwlk->readers--;
+
+  release(&rwlk->lock);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  /*
+   * 先登记：
+   * 已经有 writer 在等待。
+   */
+  acquire(&rwlk->lock);
+
+  rwlk->waiting_writers++;
+
+  release(&rwlk->lock);
+
+  for(;;){
+    acquire(&rwlk->lock);
+
+    if(rwlk->writer == 0 &&
+       rwlk->readers == 0){
+
+      rwlk->waiting_writers--;
+      rwlk->writer = 1;
+
+      release(&rwlk->lock);
+      return;
+    }
+
+    release(&rwlk->lock);
+  }
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  acquire(&rwlk->lock);
+
+  if(rwlk->writer == 0)
+    panic("write_release");
+
+  rwlk->writer = 0;
+
+  release(&rwlk->lock);
 }
 
 void
@@ -180,8 +228,11 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  initlock(&rwlk->lock, "rwspinlock");
+
+  rwlk->readers = 0;
+  rwlk->writer = 0;
+  rwlk->waiting_writers = 0;
 }
 
 // Test rwspinlock implementation.
