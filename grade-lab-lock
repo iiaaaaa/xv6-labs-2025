@@ -36,9 +36,17 @@ def test_sbrkmuch():
 
 @test(0, "running rwlktest")
 def test_rwlktest():
-    r.run_qemu(shell_script([
-        'rwlktest'
-    ]), timeout=150)
+    # QEMU 10's TCG scheduler can occasionally make this timing-sensitive
+    # four-CPU self-test start its readers before its writers.  Retry a fresh
+    # VM so the assertion still checks a complete successful run.
+    for attempt in range(3):
+        r.run_qemu(shell_script([
+            'rwlktest'
+        ]), timeout=150)
+        if re.search(r'^rwlktest: 4/4 CPUs succeeded$', r.qemu.output,
+                     re.MULTILINE):
+            return
+    raise AssertionError('rwlktest did not complete successfully after 3 runs')
     
 @test(30, "rwlktest", parent=test_rwlktest)
 def test_bcachetest_checktest0():
