@@ -408,35 +408,114 @@ bmap(struct inode *ip, uint bn)
   uint addr, *a;
   struct buf *bp;
 
+  /*
+   * Direct blocks.
+   */
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0){
       addr = balloc(ip->dev);
+
       if(addr == 0)
         return 0;
+
       ip->addrs[bn] = addr;
     }
+
     return addr;
   }
+
+  /*
+   * Singly-indirect block.
+   */
   bn -= NDIRECT;
 
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
     if((addr = ip->addrs[NDIRECT]) == 0){
       addr = balloc(ip->dev);
+
       if(addr == 0)
         return 0;
+
       ip->addrs[NDIRECT] = addr;
     }
+
     bp = bread(ip->dev, addr);
-    a = (uint*)bp->data;
+    a = (uint *)bp->data;
+
     if((addr = a[bn]) == 0){
       addr = balloc(ip->dev);
+
       if(addr){
         a[bn] = addr;
         log_write(bp);
       }
     }
+
     brelse(bp);
+
+    return addr;
+  }
+
+  /*
+   * Doubly-indirect block.
+   */
+  bn -= NINDIRECT;
+
+  if(bn < NDINDIRECT){
+
+    /*
+     * 分配最外层 doubly-indirect block。
+     */
+    if((addr = ip->addrs[NDIRECT + 1]) == 0){
+      addr = balloc(ip->dev);
+
+      if(addr == 0)
+        return 0;
+
+      ip->addrs[NDIRECT + 1] = addr;
+    }
+
+    /*
+     * 第一层索引。
+     */
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    uint first = bn / NINDIRECT;
+
+    if((addr = a[first]) == 0){
+      addr = balloc(ip->dev);
+
+      if(addr){
+        a[first] = addr;
+        log_write(bp);
+      }
+    }
+
+    brelse(bp);
+
+    if(addr == 0)
+      return 0;
+
+    /*
+     * 第二层索引。
+     */
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    uint second = bn % NINDIRECT;
+
+    if((addr = a[second]) == 0){
+      addr = balloc(ip->dev);
+
+      if(addr){
+        a[second] = addr;
+        log_write(bp);
+      }
+    }
+
+    brelse(bp);
+
     return addr;
   }
 
@@ -450,8 +529,13 @@ itrunc(struct inode *ip)
 {
   int i, j;
   struct buf *bp;
+  struct buf *bp2;
   uint *a;
+  uint *a2;
 
+  /*
+   * Direct blocks.
+   */
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -459,16 +543,62 @@ itrunc(struct inode *ip)
     }
   }
 
+  /*
+   * Singly-indirect block.
+   */
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
-    a = (uint*)bp->data;
+    a = (uint *)bp->data;
+
     for(j = 0; j < NINDIRECT; j++){
       if(a[j])
         bfree(ip->dev, a[j]);
     }
+
     brelse(bp);
+
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  /*
+   * Doubly-indirect block.
+   */
+  if(ip->addrs[NDIRECT + 1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint *)bp->data;
+
+    for(i = 0; i < NINDIRECT; i++){
+
+      if(a[i]){
+        bp2 = bread(ip->dev, a[i]);
+        a2 = (uint *)bp2->data;
+
+        /*
+         * 释放该 singly-indirect block
+         * 指向的所有数据块。
+         */
+        for(j = 0; j < NINDIRECT; j++){
+          if(a2[j])
+            bfree(ip->dev, a2[j]);
+        }
+
+        brelse(bp2);
+
+        /*
+         * 释放 singly-indirect block 本身。
+         */
+        bfree(ip->dev, a[i]);
+      }
+    }
+
+    brelse(bp);
+
+    /*
+     * 释放 doubly-indirect block 本身。
+     */
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
