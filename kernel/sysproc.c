@@ -147,13 +147,26 @@ sys_cpupin(void)
 {
   struct proc *p = myproc();
   int cpu;
+  int running_cpu;
 
   argint(0, &cpu);
   if (cpu < 0 || cpu >= NCPU)
     return -1;
+
+  push_off();
+  running_cpu = cpuid();
+  pop_off();
+
   acquire(&p->lock);
   p->pincpu = &cpus[cpu];
   release(&p->lock);
+
+  // Setting pincpu only affects the scheduler's next choice.  Yield now when
+  // the process is on a different CPU, otherwise a CPU-bound caller can keep
+  // running on its old CPU for a whole time slice and defeat the pinning.
+  if (running_cpu != cpu)
+    yield();
+
   return 0;
 }
 #endif

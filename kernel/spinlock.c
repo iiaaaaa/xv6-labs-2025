@@ -61,13 +61,13 @@ initlock(struct spinlock *lk, char *name)
 void
 acquire(struct spinlock *lk)
 {
+#ifdef LAB_LOCK
+  int nts = 0;
+#endif
+
   push_off(); // disable interrupts to avoid deadlock.
   if(holding(lk))
     panic("acquire");
-
-#ifdef LAB_LOCK
-    __sync_fetch_and_add(&(lk->n), 1);
-#endif      
 
   // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
   //   a5 = 1
@@ -75,10 +75,14 @@ acquire(struct spinlock *lk)
   //   amoswap.w.aq a5, a5, (s1)
   while(__sync_lock_test_and_set(&lk->locked, 1) != 0) {
 #ifdef LAB_LOCK
-    __sync_fetch_and_add(&(lk->nts), 1);
+    nts++;
 #else
    ;
 #endif
+    // Do not continuously issue atomic swaps while another CPU owns the
+    // lock.  Wait with ordinary loads, then retry the atomic acquisition.
+    while(__atomic_load_n(&lk->locked, __ATOMIC_RELAXED) != 0)
+      ;
   }
 
   // Tell the C compiler and the processor to not move loads or stores
@@ -89,6 +93,13 @@ acquire(struct spinlock *lk)
 
   // Record info about lock acquisition for holding() and debugging.
   lk->cpu = mycpu();
+
+#ifdef LAB_LOCK
+  // The holder is the sole writer of these statistics.  Updating them here
+  // avoids an extra atomic operation in every failed test-and-set attempt.
+  lk->n++;
+  lk->nts += nts;
+#endif
 }
 
 // Release the lock.
