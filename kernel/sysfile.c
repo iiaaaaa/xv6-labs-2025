@@ -302,6 +302,59 @@ create(char *path, short type, short major, short minor)
 }
 
 uint64
+sys_symlink(void)
+{
+  char target[MAXPATH];
+  char path[MAXPATH];
+  struct inode *ip;
+  int len;
+
+  /*
+   * 第一个参数：target
+   * 第二个参数：path
+   */
+  if(argstr(0, target, MAXPATH) < 0)
+    return -1;
+
+  if(argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+
+  /*
+   * 创建 symbolic-link inode。
+   * target 本身此时可以不存在。
+   */
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+
+  /*
+   * 把 target pathname 连同 '\0'
+   * 保存到 symlink inode 的数据块里。
+   */
+  len = strlen(target) + 1;
+
+  if(writei(ip,
+            0,
+            (uint64)target,
+            0,
+            len) != len){
+
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+
+  end_op();
+
+  return 0;
+}
+
+uint64
 sys_open(void)
 {
   char path[MAXPATH];
@@ -328,6 +381,62 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+
+  /*
+   * Follow symbolic links unless O_NOFOLLOW is specified.
+   */
+  if((omode & O_NOFOLLOW) == 0){
+
+    int depth = 0;
+
+    while(ip->type == T_SYMLINK){
+
+      /*
+       * 防止 symbolic-link cycle。
+       */
+      if(depth >= 10){
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+
+      depth++;
+
+      char target[MAXPATH];
+
+      int n = readi(ip,
+                    0,
+                    (uint64)target,
+                    0,
+                    MAXPATH);
+
+      if(n <= 0){
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+
+      /*
+       * 防止异常 inode 中没有 '\0'。
+       */
+      target[MAXPATH - 1] = '\0';
+
+      /*
+       * 释放当前 symbolic-link inode。
+       */
+      iunlockput(ip);
+
+      /*
+       * 查找它指向的新 pathname。
+       */
+      if((ip = namei(target)) == 0){
+        end_op();
+        return -1;
+      }
+
+      ilock(ip);
+    }
+  }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
