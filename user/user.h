@@ -7,6 +7,9 @@ typedef long int off_t;
 
 struct stat;
 
+void *mmap(void *, int, int, int, int, int);
+int munmap(void *, int);
+
 // system calls
 int fork(void);
 int exit(int) __attribute__((noreturn));

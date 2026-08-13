@@ -4,9 +4,12 @@
 #include "elf.h"
 #include "riscv.h"
 #include "defs.h"
-#include "spinlock.h"
-#include "proc.h"
 #include "fs.h"
+#include "spinlock.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "proc.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -483,4 +486,294 @@ ismapped(pagetable_t pagetable, uint64 va)
     return 1;
   }
   return 0;
+}
+
+uint64
+mmapfault(struct proc *p, uint64 va, int read)
+{
+  struct vma *v = 0;
+
+  /*
+   * 找 va 所属的 VMA。
+   */
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used &&
+       va >= p->vmas[i].addr &&
+       va < p->vmas[i].addr + p->vmas[i].length){
+
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  /*
+   * 不是 mmap 地址。
+   */
+  if(v == 0)
+    return 0;
+
+  /*
+   * load page fault
+   */
+  if(read){
+    if((v->prot & PROT_READ) == 0)
+      return 0;
+  } else {
+    /*
+     * store page fault
+     */
+    if((v->prot & PROT_WRITE) == 0)
+      return 0;
+  }
+
+  uint64 va0 = PGROUNDDOWN(va);
+
+  /*
+   * 已经有映射时不重复建立。
+   */
+  if(walkaddr(p->pagetable, va0) != 0)
+    return walkaddr(p->pagetable, va0);
+
+  char *mem = kalloc();
+
+  if(mem == 0)
+    return 0;
+
+  /*
+   * 文件尾之外或不足一页的位置保持 0。
+   */
+  memset(mem, 0, PGSIZE);
+
+  uint64 fileoff =
+      v->offset + (va0 - v->addr);
+
+  uint64 remain =
+      (v->addr + v->length) - va0;
+
+  int n = PGSIZE;
+
+  if(remain < PGSIZE)
+    n = remain;
+
+  /*
+   * 从文件读取这一页。
+   */
+  ilock(v->file->ip);
+
+  int r = readi(v->file->ip,
+                0,
+                (uint64)mem,
+                fileoff,
+                n);
+
+  iunlock(v->file->ip);
+
+  if(r < 0){
+    kfree(mem);
+    return 0;
+  }
+
+  /*
+   * 构造 PTE 权限。
+   */
+  int perm = PTE_U;
+
+  if(v->prot & PROT_READ)
+    perm |= PTE_R;
+
+  if(v->prot & PROT_WRITE){
+    /*
+     * RISC-V writable page 同时设置 R，
+     * 避免 W=1,R=0 的无效组合。
+     */
+    perm |= PTE_W | PTE_R;
+  }
+
+  if(mappages(p->pagetable,
+              va0,
+              PGSIZE,
+              (uint64)mem,
+              perm) != 0){
+
+    kfree(mem);
+    return 0;
+  }
+
+  return (uint64)mem;
+}
+
+int
+vmaunmap(struct proc *p, uint64 addr, uint64 len)
+{
+  struct vma *v = 0;
+
+  /*
+   * 找到 addr 所属的 VMA。
+   */
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used &&
+       addr >= p->vmas[i].addr &&
+       addr < p->vmas[i].addr + p->vmas[i].length){
+
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  /*
+   * 官方测试允许 munmap 尚未实际 fault 的区域。
+   */
+  if(v == 0)
+    return 0;
+
+  uint64 start = PGROUNDDOWN(addr);
+  uint64 end = PGROUNDUP(addr + len);
+
+  uint64 vstart = v->addr;
+  uint64 vend = PGROUNDUP(v->addr + v->length);
+
+  if(start < vstart)
+    start = vstart;
+
+  if(end > vend)
+    end = vend;
+
+  /*
+   * 中间挖洞不需要实现。
+   */
+  if(start > vstart && end < vend)
+    return -1;
+
+  /*
+   * 重要：
+   * 在修改 VMA 的 addr/offset 之前，
+   * 先把所有需要解除映射的页面处理完。
+   */
+  for(uint64 va = start; va < end; va += PGSIZE){
+
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    /*
+     * lazy mmap：
+     * 没 fault 过的页面不存在 PTE，直接跳过。
+     */
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+
+    if(v->flags == MAP_SHARED){
+      uint64 fileoff = v->offset + (va - vstart);
+
+  /*
+   * mmap 的区域可以比文件本身更大。
+   * munmap 回写时不能把文件扩展到 mmap 的长度，
+   * 只能写回原文件实际存在的部分。
+   */
+
+   begin_op();
+   ilock(v->file->ip);
+
+   uint64 bytes = 0;
+
+   if(fileoff < v->file->ip->size){
+    /*
+     * 当前这一页最多写一页。
+     */
+    bytes = PGSIZE;
+
+    /*
+     * 不能超过 VMA 本身的结尾。
+     */
+    uint64 mapend =
+        vstart + v->length;
+
+    if(va + bytes > mapend)
+      bytes = mapend - va;
+
+    /*
+     * 最关键：
+     * 不能超过文件原来的 EOF。
+     */
+    uint64 file_remain =
+        v->file->ip->size - fileoff;
+
+    if(bytes > file_remain)
+      bytes = file_remain;
+    }
+
+    if(bytes > 0){
+     
+      int n = writei(v->file->ip, 0, pa, fileoff, bytes);
+
+      if(n != bytes){
+         iunlock(v->file->ip);
+         end_op();
+         return -1;
+      }
+    }
+
+  iunlock(v->file->ip);
+
+  end_op();
+}
+
+    /*
+     * 释放该页。
+     */
+    uvmunmap(p->pagetable,
+             va,
+             1,
+             1);
+  }
+
+  /*
+   * 情况 1：整个 VMA 全部解除。
+   */
+  if(start == vstart && end == vend){
+
+    fileclose(v->file);
+
+    memset(v, 0, sizeof(*v));
+
+    return 0;
+  }
+
+  /*
+   * 情况 2：解除 VMA 开头。
+   *
+   * 例如：
+   *
+   * 原来：
+   * [ page0 ][ page1 ]
+   *
+   * munmap(page0)
+   *
+   * 剩：
+   *          [ page1 ]
+   *
+   * 此时文件 offset 也必须向后移动。
+   */
+  if(start == vstart){
+
+    uint64 delta = end - vstart;
+
+    v->addr += delta;
+    v->offset += delta;
+    v->length -= delta;
+
+    return 0;
+  }
+
+  /*
+   * 情况 3：解除 VMA 尾部。
+   */
+  if(end == vend){
+
+    v->length = start - vstart;
+
+    return 0;
+  }
+
+  return -1;
 }

@@ -123,6 +123,7 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  memset(p->vmas, 0, sizeof(p->vmas));
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -272,7 +273,18 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
-
+  /*
+   * 复制父进程的 mmap VMA。
+   *
+   * mmap 页本身无需共享。
+   * 子进程之后 page fault 时重新加载即可。
+   */
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      np->vmas[i].file = filedup(p->vmas[i].file);
+    }
+  }
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
@@ -327,7 +339,16 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
-
+  
+  /*
+ * 自动解除所有 mmap VMA。
+ */
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      vmaunmap(p, p->vmas[i].addr, p->vmas[i].length);
+    }
+  }
+    
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){
